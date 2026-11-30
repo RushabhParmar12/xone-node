@@ -51,12 +51,20 @@ Do not run `xone version` directly: it starts a mainnet node with RPC open to th
 | `./xone.sh logs [N]` | Follow the live log |
 | `./xone.sh logs --errors` | Recent warnings and errors |
 | `./xone.sh logs --save` | Save the full log to `logs/` |
+| `./xone.sh attach` | JavaScript console on the node (`exit` to leave) |
+| `./xone.sh attach "eth.blockNumber"` | Run one console command |
 | `./xone.sh rpc <method> [params]` | Raw JSON-RPC call |
 | `./xone.sh account create\|show\|backup` | Manage the node's coinbase key |
 | `./xone.sh validator on\|off` | Produce blocks when elected |
 | `./xone.sh speed [secs]` | Sync speed in blocks/s |
 | `./xone.sh compare [N]` | Compare N random blocks with rpc.apothem.network |
 | `./xone.sh reset` | Delete chain data (keeps the key) and resync |
+
+## Sync modes
+
+`SYNC_MODE=snap` (default) is the fast option: on a fresh datadir the script fetches a recent epoch checkpoint (block number + hash) from `SEED_RPC` and starts xOne with `-anchor NUM:HASH -anchor.seedrpc URL`, so it downloads recent state instead of replaying every block. `SYNC_MODE=full` replays every block from genesis.
+
+To switch an existing node: `./xone.sh reset`, change `SYNC_MODE` in `config.env`, then `./xone.sh start`.
 
 ## Changing settings
 

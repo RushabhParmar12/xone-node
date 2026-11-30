@@ -34,6 +34,7 @@ load_config() {
   STOP_TIMEOUT="${STOP_TIMEOUT:-300}"; RUNTIME_IMAGE="${RUNTIME_IMAGE:-ubuntu:24.04}"
   ETHSTATS="${ETHSTATS:-}"; EXTRA_FLAGS="${EXTRA_FLAGS:-}"
   VALIDATOR="${VALIDATOR:-false}"; COINBASE="${COINBASE:-}"
+  SEED_RPC="${SEED_RPC:-https://rpc.apothem.network}"
   [ "$NETWORK" = apothem ] || die "this script supports NETWORK=apothem only (got '$NETWORK')"
   CONTAINER="xone-${NETWORK}"; CHAIN_ID=0x33
   RPC_URL="http://127.0.0.1:${RPC_PORT}"
@@ -41,10 +42,11 @@ load_config() {
 
 is_running() { docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; }
 exists()     { docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; }
-rpc() {
-  curl -s -m 10 -X POST -H 'Content-Type: application/json' \
-    --data "{\"jsonrpc\":\"2.0\",\"method\":\"$1\",\"params\":${2:-[]},\"id\":1}" "$RPC_URL"
+rpc_at() { # rpc_at URL method [params]
+  curl -s -m 15 -X POST -H 'Content-Type: application/json' \
+    --data "{\"jsonrpc\":\"2.0\",\"method\":\"$2\",\"params\":${3:-[]},\"id\":1}" "$1"
 }
+rpc() { rpc_at "$RPC_URL" "$@"; }
 hex2dec() { [ -n "$1" ] && [ "$1" != null ] && printf '%d' "$1" || echo "-"; }
 set_config() {
   if grep -q "^$1=" "$CONFIG"; then sed -i "s|^$1=.*|$1=$2|" "$CONFIG"
@@ -92,7 +94,7 @@ cmd_setup() {
 
   info "Downloading xOne"
   download "$XONE_URL" "$BIN" "${XONE_SHA256:-}" "xone"
-  info "Downloading key tool (only used to create the node account)"
+  info "Downloading key tool (creates the node account; also the attach console)"
   download "$KEYTOOL_URL" "$KEYTOOL" "${KEYTOOL_SHA256:-}" "key tool"
 
   info "Reading xone's supported flags"
@@ -126,6 +128,24 @@ cmd_start() {
   supports "authrpc.addr" && args+=(-authrpc.addr 127.0.0.1)
   supports "identity" && args+=(-identity "$NODE_NAME")
   if [ -n "$ETHSTATS" ]; then args+=(-ethstats "${NODE_NAME}:${ETHSTATS}"); fi
+
+  # Snap sync on a fresh datadir: anchor it at a recent epoch checkpoint from the seed RPC
+  if [ "$SYNC_MODE" = snap ] && ! compgen -G "$DATA/chaindata*" >/dev/null; then
+    if [ -s "$FLAGS_CACHE" ] && ! supports "anchor"; then
+      warn "xone --help does not list -anchor; starting snap sync without an anchor"
+    else
+      local head n hash
+      head=$(rpc_at "$SEED_RPC" eth_blockNumber | jq -r '.result // empty')
+      if [ -n "$head" ]; then
+        n=$(( ( $(printf '%d' "$head") / 900 - 2 ) * 900 ))
+        hash=$(rpc_at "$SEED_RPC" eth_getBlockByNumber "[\"$(printf '0x%x' "$n")\",false]" | jq -r '.result.hash // empty')
+      fi
+      if [ -n "${hash:-}" ]; then
+        args+=(-anchor "$n:$hash" -anchor.seedrpc "$SEED_RPC")
+        info "Snap sync anchored at checkpoint block $n (${hash:0:10}...)"
+      else warn "could not reach $SEED_RPC for a snap anchor; starting without one"; fi
+    fi
+  fi
 
   if [ "$VALIDATOR" = true ]; then
     [ -n "$COINBASE" ] || die "VALIDATOR=true but COINBASE is empty. Run: ./xone.sh account create"
@@ -200,6 +220,16 @@ cmd_logs() {
     --errors) docker logs "$CONTAINER" 2>&1 | grep -E "level=(WARN|ERROR|CRIT)|WARN|ERROR|panic|penalt" | tail -50 ;;
     *) docker logs -f --tail "${1:-50}" "$CONTAINER" ;;
   esac
+}
+
+cmd_attach() {
+  load_config; is_running || die "$CONTAINER is not running"
+  [ -x "$KEYTOOL" ] || die "console tool missing. Run: ./xone.sh setup"
+  if [ $# -gt 0 ]; then
+    docker run --rm --network host -v "$KEYTOOL:/usr/local/bin/geth:ro" "$RUNTIME_IMAGE" geth attach --exec "$*" "$RPC_URL"
+  else
+    docker run --rm -it --network host -v "$KEYTOOL:/usr/local/bin/geth:ro" "$RUNTIME_IMAGE" geth attach "$RPC_URL"
+  fi
 }
 
 cmd_rpc() {
@@ -293,6 +323,8 @@ ${B}Daily use${N}
   ./xone.sh logs [N]          follow the live log
   ./xone.sh logs --errors     recent warnings/errors
   ./xone.sh logs --save       save the full log to logs/
+  ./xone.sh attach            open a JavaScript console on the node (type exit to leave)
+  ./xone.sh attach "eth.blockNumber"   run one console command
   ./xone.sh rpc eth_blockNumber   raw JSON-RPC call
   ./xone.sh stop | restart    clean stop (saves state) / restart
 
@@ -328,6 +360,7 @@ case "$CMD" in
   restart) cmd_stop; cmd_start ;;
   status) cmd_status ;;
   logs) cmd_logs "$@" ;;
+  attach) cmd_attach "$@" ;;
   rpc) cmd_rpc "$@" ;;
   speed) cmd_speed "$@" ;;
   compare) cmd_compare "$@" ;;
