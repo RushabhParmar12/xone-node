@@ -35,6 +35,7 @@ load_config() {
   ETHSTATS="${ETHSTATS:-}"; EXTRA_FLAGS="${EXTRA_FLAGS:-}"
   VALIDATOR="${VALIDATOR:-false}"; COINBASE="${COINBASE:-}"
   SEED_RPC="${SEED_RPC:-https://rpc.apothem.network}"
+  BOOTNODES="${BOOTNODES:-}"; EXTERNAL_IP="${EXTERNAL_IP:-}"
   [ "$NETWORK" = apothem ] || die "this script supports NETWORK=apothem only (got '$NETWORK')"
   CONTAINER="xone-${NETWORK}"; CHAIN_ID=0x33
   RPC_URL="http://127.0.0.1:${RPC_PORT}"
@@ -126,6 +127,16 @@ cmd_start() {
     -http -http.addr 127.0.0.1 -http.port "$RPC_PORT" -http.api "$RPC_APIS"
     -authrpc.port "$AUTHRPC_PORT")
   supports "authrpc.addr" && args+=(-authrpc.addr 127.0.0.1)
+
+  # Peers: bootnodes (config, else bundled list) + advertised public IP
+  local bn="$BOOTNODES"
+  [ -z "$bn" ] && [ -f "$ROOT/bootnodes/apothem.list" ] && bn=$(grep -E '^enode://' "$ROOT/bootnodes/apothem.list" | paste -sd, -)
+  if [ -n "$bn" ]; then args+=(-bootnodes "$bn"); info "Using $(echo "$bn" | tr ',' '\n' | grep -c enode) bootnodes"
+  else warn "no bootnodes - the node may not find peers"; fi
+  local ip="$EXTERNAL_IP"
+  [ -z "$ip" ] && ip=$(curl -s -m 5 https://api.ipify.org 2>/dev/null || true)
+  if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then args+=(-nat "extip:$ip"); info "Advertising public IP $ip"
+  else warn "could not detect the public IP - set EXTERNAL_IP in config.env"; fi
   supports "identity" && args+=(-identity "$NODE_NAME")
   if [ -n "$ETHSTATS" ]; then args+=(-ethstats "${NODE_NAME}:${ETHSTATS}"); fi
 

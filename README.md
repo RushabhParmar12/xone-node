@@ -66,6 +66,10 @@ Do not run `xone version` directly: it starts a mainnet node with RPC open to th
 
 To switch an existing node: `./xone.sh reset`, change `SYNC_MODE` in `config.env`, then `./xone.sh start`.
 
+## Peers
+
+The node dials the official Apothem bootnodes in `bootnodes/apothem.list` (from XinFinOrg/XinFin-Node `testnet/bootnodes.list`) and advertises the server's public IP with `-nat extip:<ip>`. Override with `BOOTNODES` and `EXTERNAL_IP` in `config.env`. To add your own node, for example a GP5 node, append its `enode://...@<public-ip>:30303` to the list.
+
 ## Changing settings
 
 Edit `config.env`, then `./xone.sh restart`. To run next to a GP5 node on the same server, change `P2P_PORT`, `RPC_PORT` and `AUTHRPC_PORT` (e.g. 30304 / 8546 / 8552).
@@ -80,6 +84,7 @@ xone-node/
 ├── config.env.example   template (committed)
 ├── config.env           your settings (not committed)
 ├── tools/compare.sh     block/receipt comparison
+├── bootnodes/           Apothem bootnode list
 ├── bin/                 xone, key tool (not committed)
 ├── data/                chain data, keystore, .password (not committed)
 ├── logs/                saved logs (not committed)
