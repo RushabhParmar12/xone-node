@@ -1,0 +1,8 @@
+# Local settings (may contain stats secrets)
+config.env
+
+# Downloaded binaries, chain data, logs, key backups
+bin/
+data/
+logs/
+backups/
