@@ -10,6 +10,15 @@ The node runs inside an `ubuntu:24.04` Docker container with automatic restart a
 - 100 GB+ free disk
 - Port `30303` TCP + UDP open for peers
 
+## One-command install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/<OWNER>/xone-node/main/install.sh | bash -s -- \
+  --name my-node --port 30316 --rpcport 18545 --authrpc-port 18551 --mode snap start
+```
+
+This clones the repo into `/root/xone-node`, runs setup, writes your options into `config.env`, opens the P2P port in ufw (if active) and starts the node. Running it again updates the repo and config in place. Every option is optional; `--name` defaults to `<hostname>-xone`. Use `setup` instead of `start` to prepare without starting. Replace `<OWNER>` with the GitHub account or organisation that hosts this repo, and set the same URL in `DEFAULT_REPO_URL` at the top of `install.sh`.
+
 ## Setup
 
 ```bash
@@ -62,11 +71,24 @@ Do not run `xone version` directly: it starts a mainnet node with RPC open to th
 
 ## Sync modes
 
+Snap sync is the default. On every start until the chain has really begun (chain data under 200 MB), the script passes the same anchor, saved in `data/.snap-anchor`, so a first start without peers can't silently turn into a full sync from genesis. When snap sync works, the block number stays low while state downloads and then jumps to near the anchor. If it climbs from 2019 blocks instead, xOne is doing a full sync.
+
+### How the anchor is chosen
+
 `SYNC_MODE=snap` (default) is the fast option: on a fresh datadir the script fetches a recent epoch checkpoint (block number + hash) from `SEED_RPC` and starts xOne with `-anchor NUM:HASH -anchor.seedrpc URL`, so it downloads recent state instead of replaying every block. `SYNC_MODE=full` replays every block from genesis.
 
 To switch an existing node: `./xone.sh reset`, change `SYNC_MODE` in `config.env`, then `./xone.sh start`.
 
 ## Peers
+
+The public Apothem bootnodes are often full (`too many peers`), and xOne v1.4.10 fails incoming handshakes from geth-based nodes (`ecies: invalid message`). The reliable setup is to point xOne at one of your own geth/GP5 nodes with `STATIC_PEERS`, and add xOne's enode as a trusted peer on that node:
+
+```bash
+# on the GP5/geth node
+admin.addTrustedPeer("enode://<xone-node-id>@<xone-ip>:30303")
+```
+
+`./xone.sh reset` keeps the node key, so the enode (and the trusted entry) survive a resync.
 
 The node dials the official Apothem bootnodes in `bootnodes/apothem.list` (from XinFinOrg/XinFin-Node `testnet/bootnodes.list`) and advertises the server's public IP with `-nat extip:<ip>`. Override with `BOOTNODES` and `EXTERNAL_IP` in `config.env`. To add your own node, for example a GP5 node, append its `enode://...@<public-ip>:30303` to the list.
 

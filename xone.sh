@@ -28,14 +28,14 @@ load_config() {
   # shellcheck disable=SC1090
   source "$CONFIG"
   : "${NODE_NAME:?set NODE_NAME in config.env}"
-  NETWORK="${NETWORK:-apothem}"; SYNC_MODE="${SYNC_MODE:-full}"
+  NETWORK="${NETWORK:-apothem}"; SYNC_MODE="${SYNC_MODE:-snap}"
   P2P_PORT="${P2P_PORT:-30303}"; RPC_PORT="${RPC_PORT:-8545}"; AUTHRPC_PORT="${AUTHRPC_PORT:-8551}"
   RPC_APIS="${RPC_APIS:-eth,net,web3,txpool,XDPoS}"
   STOP_TIMEOUT="${STOP_TIMEOUT:-300}"; RUNTIME_IMAGE="${RUNTIME_IMAGE:-ubuntu:24.04}"
   ETHSTATS="${ETHSTATS:-}"; EXTRA_FLAGS="${EXTRA_FLAGS:-}"
   VALIDATOR="${VALIDATOR:-false}"; COINBASE="${COINBASE:-}"
   SEED_RPC="${SEED_RPC:-https://rpc.apothem.network}"
-  BOOTNODES="${BOOTNODES:-}"; EXTERNAL_IP="${EXTERNAL_IP:-}"
+  BOOTNODES="${BOOTNODES:-}"; EXTERNAL_IP="${EXTERNAL_IP:-}"; STATIC_PEERS="${STATIC_PEERS:-}"
   [ "$NETWORK" = apothem ] || die "this script supports NETWORK=apothem only (got '$NETWORK')"
   CONTAINER="xone-${NETWORK}"; CHAIN_ID=0x33
   RPC_URL="http://127.0.0.1:${RPC_PORT}"
@@ -54,6 +54,7 @@ set_config() {
   else printf '%s=%s\n' "$1" "$2" >> "$CONFIG"; fi
 }
 keystore_addr() { local f; f=$(ls "$DATA/keystore"/UTC--* 2>/dev/null | head -1); [ -n "$f" ] && echo "0x${f##*--}"; }
+chain_mb() { du -smc "$DATA"/chaindata* "$DATA"/chainstate* 2>/dev/null | tail -1 | cut -f1; }
 to_xdc() { echo "xdc${1#0x}"; }
 in_image() { docker run --rm -v "$BIN:/usr/local/bin/xone:ro" -v "$KEYTOOL:/usr/local/bin/geth:ro" -v "$DATA:/data" "$RUNTIME_IMAGE" "$@"; }
 # supports FLAG -> true if 'xone --help' mentions it (help text cached at setup)
@@ -133,6 +134,7 @@ cmd_start() {
   [ -z "$bn" ] && [ -f "$ROOT/bootnodes/apothem.list" ] && bn=$(grep -E '^enode://' "$ROOT/bootnodes/apothem.list" | paste -sd, -)
   if [ -n "$bn" ]; then args+=(-bootnodes "$bn"); info "Using $(echo "$bn" | tr ',' '\n' | grep -c enode) bootnodes"
   else warn "no bootnodes - the node may not find peers"; fi
+  if [ -n "$STATIC_PEERS" ]; then args+=(-staticnodes "$STATIC_PEERS"); info "Static peers: $(echo "$STATIC_PEERS" | tr ',' '\n' | grep -c enode)"; fi
   local ip="$EXTERNAL_IP"
   [ -z "$ip" ] && ip=$(curl -s -m 5 https://api.ipify.org 2>/dev/null || true)
   if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then args+=(-nat "extip:$ip"); info "Advertising public IP $ip"
@@ -140,18 +142,28 @@ cmd_start() {
   supports "identity" && args+=(-identity "$NODE_NAME")
   if [ -n "$ETHSTATS" ]; then args+=(-ethstats "${NODE_NAME}:${ETHSTATS}"); fi
 
-  # Snap sync on a fresh datadir: anchor it at a recent epoch checkpoint from the seed RPC
-  if [ "$SYNC_MODE" = snap ] && ! compgen -G "$DATA/chaindata*" >/dev/null; then
-    if [ -s "$FLAGS_CACHE" ] && ! supports "anchor"; then
+  # Snap sync: anchor at a recent epoch checkpoint from the seed RPC. Applied on
+  # every start until the chain has really started (chain data < 200 MB), so a
+  # first start without peers doesn't silently turn into a full sync later.
+  local anchor_file="$DATA/.snap-anchor"
+  if [ "$SYNC_MODE" = snap ]; then
+    if [ "$(chain_mb)" -ge 200 ] 2>/dev/null; then
+      info "Snap sync: chain already started ($(chain_mb) MB), no anchor needed"
+    elif [ -s "$FLAGS_CACHE" ] && ! supports "anchor"; then
       warn "xone --help does not list -anchor; starting snap sync without an anchor"
     else
-      local head n hash
-      head=$(rpc_at "$SEED_RPC" eth_blockNumber | jq -r '.result // empty')
-      if [ -n "$head" ]; then
-        n=$(( ( $(printf '%d' "$head") / 900 - 2 ) * 900 ))
-        hash=$(rpc_at "$SEED_RPC" eth_getBlockByNumber "[\"$(printf '0x%x' "$n")\",false]" | jq -r '.result.hash // empty')
+      local n="" hash="" head
+      if [ -s "$anchor_file" ]; then
+        read -r n hash < "$anchor_file"
+      else
+        head=$(rpc_at "$SEED_RPC" eth_blockNumber | jq -r '.result // empty')
+        if [ -n "$head" ]; then
+          n=$(( ( $(printf '%d' "$head") / 900 - 2 ) * 900 ))
+          hash=$(rpc_at "$SEED_RPC" eth_getBlockByNumber "[\"$(printf '0x%x' "$n")\",false]" | jq -r '.result.hash // empty')
+          [ -n "$hash" ] && echo "$n $hash" > "$anchor_file"
+        fi
       fi
-      if [ -n "${hash:-}" ]; then
+      if [ -n "$hash" ]; then
         args+=(-anchor "$n:$hash" -anchor.seedrpc "$SEED_RPC")
         info "Snap sync anchored at checkpoint block $n (${hash:0:10}...)"
       else warn "could not reach $SEED_RPC for a snap anchor; starting without one"; fi
@@ -196,7 +208,7 @@ cmd_status() {
   echo "${B}State:${N}     ${G}running${N}  $(docker ps --filter "name=^${CONTAINER}$" --format '{{.Status}}')"
   local ver; ver=$(rpc web3_clientVersion | jq -r '.result // empty')
   if [ -z "$ver" ]; then echo "${B}RPC:${N}       not answering yet (node may still be starting)"; return 0; fi
-  local cid blk peers sync cur hi
+  local cid blk peers sync
   cid=$(rpc eth_chainId | jq -r .result)
   blk=$(hex2dec "$(rpc eth_blockNumber | jq -r .result)")
   peers=$(hex2dec "$(rpc net_peerCount | jq -r .result)")
@@ -205,12 +217,15 @@ cmd_status() {
   echo "${B}Chain ID:${N}  $cid $([ "$cid" = "$CHAIN_ID" ] && echo "${G}(correct)${N}" || echo "${R}(expected $CHAIN_ID)${N}")"
   echo "${B}Block:${N}     $blk"
   echo "${B}Peers:${N}     $peers"
-  if [ "$sync" = false ]; then echo "${B}Sync:${N}      ${G}synced${N}"
-  else
-    cur=$(hex2dec "$(echo "$sync" | jq -r .currentBlock 2>/dev/null)"); hi=$(hex2dec "$(echo "$sync" | jq -r .highestBlock 2>/dev/null)")
-    if [ "$hi" != - ] && [ "$hi" -gt 0 ] 2>/dev/null; then echo "${B}Sync:${N}      $cur / $hi ($(awk "BEGIN{printf \"%.2f\", $cur*100/$hi}")%)"
-    else echo "${B}Sync:${N}      syncing"; fi
-  fi
+  # xone's eth_syncing can say false while far behind, so compare with the seed RPC
+  local tip; tip=$(hex2dec "$(rpc_at "$SEED_RPC" eth_blockNumber | jq -r '.result // empty')")
+  if [ "$peers" = 0 ] || [ "$peers" = - ]; then
+    echo "${B}Sync:${N}      ${Y}waiting for peers${N}"
+  elif [ "$tip" != - ] && [ "$blk" != - ] && [ $(( tip - blk )) -gt 50 ]; then
+    echo "${B}Sync:${N}      $blk / $tip ($(awk "BEGIN{printf \"%.2f\", $blk*100/$tip}")%) - $(( tip - blk )) blocks behind"
+  elif [ "$tip" != - ]; then echo "${B}Sync:${N}      ${G}synced${N} (network tip $tip)"
+  elif [ "$sync" = false ]; then echo "${B}Sync:${N}      synced (could not reach $SEED_RPC to confirm)"
+  else echo "${B}Sync:${N}      syncing"; fi
   echo "${B}Disk:${N}      $(du -sh "$DATA" 2>/dev/null | cut -f1)"
   if [ "$VALIDATOR" != true ]; then echo "${B}Validator:${N} off"
   else
@@ -315,10 +330,17 @@ cmd_validator() {
 
 cmd_reset() {
   load_config
-  echo "${R}This deletes all chain data in $DATA (the keystore and password are kept).${N}"
+  echo "${R}This deletes all chain data in $DATA.${N} The keystore, password and node key are kept,"
+  echo "so the node's address and enode stay the same."
   confirm "Are you sure?" || return
   cmd_stop
-  find "$DATA" -mindepth 1 -maxdepth 1 ! -name keystore ! -name .password -exec rm -rf {} + && ok "chain data deleted. Start again with ./xone.sh start"
+  local keep; keep=$(mktemp -d)
+  # keep the P2P identity (nodekey) wherever xone stores it
+  (cd "$DATA" && find . -path ./keystore -prune -o -type f \( -iname '*nodekey*' -o -iname '*node.key*' -o -iname 'p2p*key*' \) -print0 | while IFS= read -r -d '' f; do
+     mkdir -p "$keep/$(dirname "$f")"; cp -p "$f" "$keep/$f"; done)
+  find "$DATA" -mindepth 1 -maxdepth 1 ! -name keystore ! -name .password -exec rm -rf {} +
+  cp -rp "$keep/." "$DATA/" && rm -rf "$keep"
+  ok "chain data deleted (node key kept: $(cd "$DATA" && find . -path ./keystore -prune -o -type f \( -iname '*nodekey*' -o -iname '*node.key*' -o -iname 'p2p*key*' \) -print | wc -l) file(s)). Start again with ./xone.sh start"
 }
 
 cmd_help() { cat <<EOF
@@ -351,7 +373,7 @@ ${B}Testing${N}
 
 ${B}Maintenance${N}
   ./xone.sh setup --force     re-download the binaries
-  ./xone.sh reset             delete chain data (keeps the key) and resync
+  ./xone.sh reset             delete chain data (keeps keys + enode) and resync
 
 Add -y to skip confirmation prompts.
 EOF
